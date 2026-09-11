@@ -1,37 +1,48 @@
-/* Custom styles for Discord Sport Notifier */
-body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
+/* Small refinements Tailwind utilities don't cover. */
+
+html {
+  scroll-behavior: smooth;
 }
 
-.fade-enter-active, .fade-leave-active {
-  transition: opacity 0.3s;
+/* Horizontal server rail on small screens. */
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
-.fade-enter, .fade-leave-to {
-  opacity: 0;
-}
-
-/* Form focus styles */
-input:focus, textarea:focus, select:focus {
-  outline: none;
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.5);
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
-/* Button styles */
-button {
-  transition: all 0.2s;
+/* Slim scrollbars inside the team picker. */
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(148 163 184 / 0.4) transparent;
+}
+.thin-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background-color: rgb(148 163 184 / 0.35);
+  border-radius: 9999px;
+}
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
 }
 
-button:focus {
-  outline: none;
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.5);
+/* Native select arrows are hard to see on the dark surfaces. */
+select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  background-size: 1.05rem;
+  padding-right: 2.25rem;
+  appearance: none;
 }
 
-/* Table styles */
-th {
-  font-weight: 600;
-}
-
-/* Environment button styles */
-.env-button {
-  transition: all 0.2s;
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }

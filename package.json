@@ -2,7 +2,7 @@
   "name": "discord-sport-notifier",
   "version": "1.0.0",
   "description": "A discord chatbot that notifies roles when a game is coming up for your favorite sports teams",
-  "main": "index.js",
+  "main": "dist/index.js",
   "scripts": {
     "start": "node dist/index.js",
     "start:ui": "node dist/src/server.js",
@@ -24,7 +24,6 @@
   "homepage": "https://github.com/charlesabarnes/discord-sport-notifier#readme",
   "dependencies": {
     "@types/node": "^22.10.0",
-    "axios": "^1.7.8",
     "body-parser": "^2.2.0",
     "connect-mongo": "^5.1.0",
     "cors": "^2.8.5",

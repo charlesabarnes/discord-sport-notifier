@@ -1,19 +1,39 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="h-full">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{{title}} - Discord Sport Notifier</title>
-  <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+  <meta name="color-scheme" content="dark light">
+  <title>{{title}} · Sport Notifier</title>
+
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem('theme');
+        var dark = stored ? stored === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (dark) document.documentElement.classList.add('dark');
+      } catch (e) {
+        document.documentElement.classList.add('dark');
+      }
+    })();
+  </script>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: { extend: { colors: {
+        blurple: { DEFAULT: '#5865f2', hover: '#4752c4' },
+        ink: { 900: '#0b0d12', 800: '#11141c', 700: '#171b26', 600: '#1e2330', 500: '#2a3040' }
+      } } }
+    }
+  </script>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
-<body class="bg-gray-100 min-h-screen flex items-center justify-center">
-  <div class="max-w-md w-full">
+<body class="flex h-full items-center justify-center bg-slate-50 px-4 text-slate-900 antialiased dark:bg-ink-900 dark:text-slate-100">
+  <div class="w-full max-w-sm">
     {{{body}}}
-
-    <div class="mt-8 text-center text-gray-500 text-sm">
-      <p>&copy; 2025 Discord Sport Notifier</p>
-    </div>
+    <p class="mt-6 text-center text-xs text-slate-400 dark:text-slate-500">Discord Sport Notifier</p>
   </div>
 </body>
 </html>
