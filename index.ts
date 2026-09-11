@@ -1,9 +1,8 @@
 import { Client, GatewayIntentBits, TextChannel } from 'discord.js';
 import * as dotenv from 'dotenv';
 import { MongoClient, Db, Collection } from 'mongodb';
-import mongoose from 'mongoose';
-import { connectToDatabase, getConfigFromMongoDB, Config, ConfigTeam, ConfigLeague } from './src/models/db';
-import { getUpcomingEvents, getUpcomingTeamEvents, ESPNEvent } from './src/libs/espn';
+import { connectToDatabase, getConfigFromMongoDB, Config } from './src/models/db';
+import { getUpcomingEvents, getUpcomingTeamEvents, ScheduledSession, SessionType } from './src/libs/espn';
 
 dotenv.config();
 
@@ -13,6 +12,15 @@ const MONGODB_URI = process.env.MONGODB_URI; // Your MongoDB connection string
 const DB_NAME = process.env.DB_NAME || 'sportsdb';
 const COLLECTION_NAME = process.env.ESPN_COLLECTION_NAME || 'espngames'; // New collection for ESPN data
 
+/** How often to re-read config and re-fetch schedules from ESPN. */
+const SCHEDULE_REFRESH_MS = 60 * 60 * 1000; // hourly
+/** How often to look for games that are about to start. */
+const NOTIFICATION_CHECK_MS = 60 * 1000;
+/** A game is "starting" if it falls within this window either side of now. */
+const NOTIFY_WINDOW_MS = 10 * 60 * 1000;
+/** Finished games are dropped once they are this far in the past. */
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 type Game = {
   eventId: string;
   eventName: string;
@@ -21,11 +29,13 @@ type Game = {
   teamId?: string;
   notifyRoleId: string;
   channelId: string;
+  /** Present only on rows written by session-aware code; see migrateLegacyRows. */
+  sessionType?: SessionType;
+  sessionLabel?: string;
 };
 
 // Initialize config
 let config: Config = { teams: [], leagues: [] };
-
 
 let db: Db;
 let gamesCollection: Collection<Game>;
@@ -37,53 +47,74 @@ async function connectToMongoDBForGames() {
   db = mongoClient.db(DB_NAME);
   gamesCollection = db.collection(COLLECTION_NAME);
   console.log('Connected to MongoDB for games collection');
+
+  // checkDatabaseForNotifications runs every minute against this collection.
+  await gamesCollection.createIndex({ eventId: 1 }, { unique: true });
+  await gamesCollection.createIndex({ eventDate: 1, notified: 1 });
+}
+
+/**
+ * Drop rows written before the bot understood sessions.
+ *
+ * Those rows scheduled a racing weekend off the *event* date, which ESPN sets
+ * to the first practice session - so an F1 row would fire on Friday morning
+ * under the Grand Prix name. Anything already in the notification window is
+ * left alone so a restart cannot double-notify.
+ */
+async function migrateLegacyRows() {
+  const safelyInTheFuture = new Date(Date.now() + 60 * 60 * 1000);
+
+  const result = await gamesCollection.deleteMany({
+    sessionType: { $exists: false },
+    eventDate: { $gt: safelyInTheFuture }
+  });
+
+  if (result.deletedCount) {
+    console.log(`Removed ${result.deletedCount} pre-session schedule rows; they will be re-fetched`);
+  }
+}
+
+/** Keep the collection from growing without bound. */
+async function pruneFinishedGames() {
+  const cutoff = new Date(Date.now() - RETENTION_MS);
+  const result = await gamesCollection.deleteMany({ eventDate: { $lt: cutoff } });
+
+  if (result.deletedCount) {
+    console.log(`Pruned ${result.deletedCount} games older than ${RETENTION_MS / 86400000} days`);
+  }
 }
 
 client.once('ready', async () => {
   console.log(`Logged in as ${client.user?.tag}!`);
-  
+
   // Connect to MongoDB for our games collection
   await connectToMongoDBForGames();
-  
+
   // Connect to Mongoose for config
   await connectToDatabase();
-  
+
+  await migrateLegacyRows();
+
   // Get the configuration from MongoDB
   config = await getConfigFromMongoDB();
   console.log(`Loaded config from MongoDB: ${config.teams.length} teams, ${config.leagues.length} leagues`);
-  
-  // Start the scheduling
+
   console.log('Initializing event scheduling...');
-  scheduleDailyCheck();
   checkUpcomingGames().catch(err => console.error('Initial checkUpcomingGames failed:', err));
+  setInterval(() => {
+    checkUpcomingGames().catch(err => console.error('Scheduled checkUpcomingGames failed:', err));
+  }, SCHEDULE_REFRESH_MS);
+  console.log(`Refreshing schedules every ${SCHEDULE_REFRESH_MS / 60000} minutes`);
+
   console.log('Starting notification check interval (every 60 seconds)');
-  setInterval(checkDatabaseForNotifications, 60*1000); // Check every 1 minute
+  setInterval(checkDatabaseForNotifications, NOTIFICATION_CHECK_MS);
 });
-
-function scheduleDailyCheck() {
-  const now = new Date();
-  const nextCheck = new Date();
-  nextCheck.setDate(nextCheck.getDate() + 1);
-  nextCheck.setHours(0, 0, 0, 0); // Next midnight
-
-  const timeUntilNextCheck = nextCheck.getTime() - now.getTime();
-  console.log(`Scheduling next daily check for ${nextCheck.toISOString()}, in ${Math.round(timeUntilNextCheck / 1000 / 60)} minutes`);
-  
-  setTimeout(() => {
-    console.log('Running scheduled daily check at', new Date().toISOString());
-    checkUpcomingGames();
-    setInterval(() => {
-      console.log('Running scheduled daily check at', new Date().toISOString());
-      checkUpcomingGames();
-    }, 86400000); // Every 24 hours after that
-  }, timeUntilNextCheck);
-}
 
 async function checkUpcomingGames() {
   try {
     console.log(`Starting checkUpcomingGames at ${new Date().toISOString()}`);
-    
-    // Refresh config from database
+
+    // Refresh config from database so UI changes take effect without a restart
     config = await getConfigFromMongoDB();
     console.log(`Refreshed config: ${config?.teams?.length || 0} teams and ${config?.leagues?.length || 0} leagues`);
 
@@ -96,51 +127,63 @@ async function checkUpcomingGames() {
     });
 
     await Promise.all([...teamPromises, ...leaguePromises]);
+    await pruneFinishedGames();
     console.log('Completed checkUpcomingGames successfully');
   } catch (error) {
     console.error('Error in checkUpcomingGames:', error);
   }
 }
 
+/** Upsert a session, leaving any existing `notified` flag untouched. */
+async function storeSession(session: ScheduledSession, notifyRoleId: string, channelId: string, teamId?: string) {
+  const gameDate = new Date(session.date);
+
+  console.log(`Event: ${session.name}, Date: ${session.date}, Parsed date: ${gameDate}`);
+
+  await gamesCollection.updateOne(
+    { eventId: session.id },
+    {
+      $set: {
+        eventId: session.id,
+        eventName: session.name,
+        eventDate: gameDate,
+        notifyRoleId,
+        channelId,
+        sessionType: session.sessionType,
+        ...(session.sessionLabel ? { sessionLabel: session.sessionLabel } : {}),
+        ...(teamId ? { teamId } : {})
+      }
+    },
+    { upsert: true }
+  );
+}
+
 async function fetchUpcomingLeagueEvents(leagueId: string, sport: string, notifyRoleId: string, leagueChannelId: string, excludedWords?: string[]) {
   try {
     console.log(`Fetching events for league ${leagueId} (${sport})`);
 
-    const events = await getUpcomingEvents(sport, leagueId);
+    const sessions = await getUpcomingEvents(sport, leagueId);
 
-    if (events && events.length > 0) {
-      for (const event of events) {
-        if (excludedWords && excludedWords.length > 0) {
-          const excluded = excludedWords.some(word =>
-            event.name.toLowerCase().includes(word.toLowerCase())
-          );
-          if (excluded) {
-            console.log(`Excluded event: ${event.name}`);
-            continue;
-          }
-        }
-
-        // ESPN uses ISO 8601 date format
-        const gameDate = new Date(event.date);
-
-        console.log(`Event: ${event.name}, Date: ${event.date}, Parsed date: ${gameDate}`);
-        const game = {
-          eventId: event.id,
-          eventName: event.name,
-          eventDate: gameDate,
-          notifyRoleId,
-          channelId: leagueChannelId,
-        };
-        await gamesCollection.updateOne(
-          { eventId: event.id },
-          { $set: game },
-          { upsert: true }
-        );
-      }
-      console.log(`Fetched and stored ${events.length} events for league ${leagueId}`);
-    } else {
+    if (!sessions.length) {
       console.log(`No upcoming events found for league ${leagueId}`);
+      return;
     }
+
+    for (const session of sessions) {
+      if (excludedWords?.length) {
+        const excluded = excludedWords.some(word =>
+          session.name.toLowerCase().includes(word.toLowerCase())
+        );
+        if (excluded) {
+          console.log(`Excluded event: ${session.name}`);
+          continue;
+        }
+      }
+
+      await storeSession(session, notifyRoleId, leagueChannelId);
+    }
+
+    console.log(`Fetched and stored ${sessions.length} events for league ${leagueId}`);
   } catch (error) {
     console.error(`Error fetching upcoming league events for league ${leagueId}:`, error);
   }
@@ -150,59 +193,56 @@ async function fetchUpcomingGames(teamId: string, sport: string, leagueSlug: str
   try {
     console.log(`Fetching games for team ${teamId} (${sport}/${leagueSlug})`);
 
-    const events = await getUpcomingTeamEvents(sport, leagueSlug, teamId);
+    const sessions = await getUpcomingTeamEvents(sport, leagueSlug, teamId);
 
-    if (events && events.length > 0) {
-      for (const event of events) {
-        // ESPN uses ISO 8601 date format
-        const gameDate = new Date(event.date);
-
-        console.log(`Event: ${event.name}, Date: ${event.date}, Parsed date: ${gameDate}`);
-        const game = {
-          eventId: event.id,
-          eventName: event.name,
-          eventDate: gameDate,
-          teamId,
-          notifyRoleId,
-          channelId: leagueChannelId,
-        };
-        await gamesCollection.updateOne(
-          { eventId: event.id },
-          { $set: game },
-          { upsert: true }
-        );
-      }
-      console.log(`Fetched and stored ${events.length} games for team ${teamId}`);
-    } else {
+    if (!sessions.length) {
       console.log(`No upcoming games found for team ${teamId}`);
+      return;
     }
+
+    for (const session of sessions) {
+      await storeSession(session, notifyRoleId, leagueChannelId, teamId);
+    }
+
+    console.log(`Fetched and stored ${sessions.length} games for team ${teamId}`);
   } catch (error) {
     console.error(`Error fetching upcoming games for team ${teamId}:`, error);
   }
 }
 
 async function checkDatabaseForNotifications() {
-  const tenMinutesAgo = new Date((new Date()).getTime() - 600000);
-  const tenMinutesFromNow = new Date((new Date()).getTime() + 600000);
+  const now = Date.now();
 
   try {
     const games = await gamesCollection.find({
-      eventDate: { $gte: tenMinutesAgo, $lte: tenMinutesFromNow },
+      eventDate: { $gte: new Date(now - NOTIFY_WINDOW_MS), $lte: new Date(now + NOTIFY_WINDOW_MS) },
       $or: [
         { notified: { $exists: false } },
         { notified: false }
       ]
     }).toArray();
+
     for (const game of games) {
-      const channel = client.channels.cache.get(game.channelId!) as TextChannel;
-      if (channel) {
-        const eventDateUnix = Math.floor(game.eventDate.getTime()/1000);
-        channel.send(`<@&${game.notifyRoleId}> A game is coming up: ${game.eventName} at <t:${eventDateUnix}:R>`);
-        await gamesCollection.updateOne(
-          { eventId: game.eventId },
-          { $set: { notified: true } }
-        );
+      // fetch() falls back to the API when the channel is not in the gateway
+      // cache; cache.get() would silently drop the notification.
+      const channel = await client.channels.fetch(game.channelId).catch(error => {
+        console.error(`Could not fetch channel ${game.channelId} for ${game.eventName}:`, error.message);
+        return null;
+      });
+
+      if (!channel?.isTextBased()) {
+        console.error(`Channel ${game.channelId} is unavailable or not a text channel; skipping ${game.eventName}`);
+        continue;
       }
+
+      const eventDateUnix = Math.floor(game.eventDate.getTime() / 1000);
+      await (channel as TextChannel).send(
+        `<@&${game.notifyRoleId}> A game is coming up: ${game.eventName} at <t:${eventDateUnix}:R>`
+      );
+      await gamesCollection.updateOne(
+        { eventId: game.eventId },
+        { $set: { notified: true } }
+      );
     }
   } catch (error) {
     console.error('Error checking database for notifications:', error);

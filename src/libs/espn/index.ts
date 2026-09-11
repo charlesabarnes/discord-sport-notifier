@@ -113,6 +113,11 @@ export interface ESPNEvent {
 export interface ESPNCompetition {
   id: string;
   date: string;
+  type?: {
+    id: string;
+    abbreviation?: string;
+    text?: string;
+  };
   venue?: {
     id: string;
     fullName: string;
@@ -167,6 +172,96 @@ export interface ESPNTeamsResponse {
       teams: { team: ESPNTeam }[];
     }[];
   }[];
+}
+
+/**
+ * A single notifiable session.
+ *
+ * Most leagues have one session per event (an NFL game, an MLB game), but
+ * racing events are weekends: one ESPN "event" carries several competitions
+ * (FP1, FP2, FP3, Qualifying, Race). The event's own `date` is the *first*
+ * session, so scheduling off `event.date` pings people for Friday practice.
+ * We flatten to sessions and let callers pick which ones matter.
+ */
+export type SessionType = 'practice' | 'qualifying' | 'sprint' | 'race' | 'standard';
+
+export interface ScheduledSession {
+  /** Competition id when the event has real sessions, else the event id. */
+  id: string;
+  /** Display name, suffixed with the session when there is more than one. */
+  name: string;
+  date: string;
+  sessionType: SessionType;
+  /** ESPN's own label, e.g. "FP1", "Qual", "Race". Undefined for plain fixtures. */
+  sessionLabel?: string;
+}
+
+/**
+ * Session types that are worth a notification. Practice and qualifying are
+ * deliberately excluded: the race is the event people set an alarm for.
+ */
+export const NOTIFIED_SESSION_TYPES: SessionType[] = ['race', 'standard'];
+
+/**
+ * Classify an ESPN competition type into a session type.
+ *
+ * ESPN's `type.id` is not reliable on its own - a practice session and a
+ * standard NFL fixture are both id "1" - so the abbreviation leads.
+ */
+export function classifySession(competition: ESPNCompetition): SessionType {
+  const abbr = (competition.type?.abbreviation || '').toUpperCase();
+
+  if (!abbr || abbr === 'STD') return 'standard';
+  if (abbr.startsWith('FP') || abbr.startsWith('PRAC')) return 'practice';
+  if (abbr.startsWith('SPRINT')) {
+    // "SprintQual" is qualifying for the sprint, not a race.
+    return abbr.includes('QUAL') ? 'qualifying' : 'sprint';
+  }
+  if (abbr.includes('QUAL')) return 'qualifying';
+  if (abbr.startsWith('RACE')) return 'race';
+
+  return 'standard';
+}
+
+/**
+ * Flatten an ESPN event into its notifiable sessions.
+ *
+ * Single-competition events (every stick-and-ball league, plus NASCAR and
+ * IndyCar, which expose only the race) come back unchanged so behaviour there
+ * is identical to reading `event.date`.
+ */
+export function toSessions(event: ESPNEvent): ScheduledSession[] {
+  const competitions = event.competitions || [];
+
+  // No competition detail, or a single untyped one: the event *is* the session.
+  if (competitions.length <= 1) {
+    return [{
+      id: event.id,
+      name: event.name,
+      date: event.date,
+      sessionType: competitions.length === 1 ? classifySession(competitions[0]) : 'standard'
+    }];
+  }
+
+  return competitions.map(competition => {
+    const sessionType = classifySession(competition);
+    const label = competition.type?.abbreviation;
+
+    return {
+      id: competition.id || `${event.id}-${sessionType}`,
+      name: label ? `${event.name} - ${label}` : event.name,
+      date: competition.date || event.date,
+      sessionType,
+      sessionLabel: label
+    };
+  });
+}
+
+/**
+ * Flatten to sessions and keep only the ones worth notifying for.
+ */
+export function toNotifiableSessions(event: ESPNEvent): ScheduledSession[] {
+  return toSessions(event).filter(s => NOTIFIED_SESSION_TYPES.includes(s.sessionType));
 }
 
 /**
@@ -245,29 +340,30 @@ export async function searchTeams(sport: string, league: string, query: string):
 }
 
 /**
- * Get upcoming events for a league (next 7 days)
+ * Upcoming sessions for a league.
+ *
+ * Returns sessions rather than events so that a race weekend contributes only
+ * its race, not its practice sessions.
  */
-export async function getUpcomingEvents(sport: string, league: string): Promise<ESPNEvent[]> {
+export async function getUpcomingEvents(sport: string, league: string): Promise<ScheduledSession[]> {
   const scoreboard = await getScoreboard(sport, league);
-  const now = new Date();
-
-  return scoreboard.events.filter(event => {
-    const eventDate = new Date(event.date);
-    return eventDate >= now;
-  });
+  return upcomingSessions(scoreboard.events || []);
 }
 
 /**
- * Get upcoming events for a specific team
+ * Upcoming sessions for a specific team.
  */
-export async function getUpcomingTeamEvents(sport: string, league: string, teamId: string): Promise<ESPNEvent[]> {
+export async function getUpcomingTeamEvents(sport: string, league: string, teamId: string): Promise<ScheduledSession[]> {
   const events = await getTeamSchedule(sport, league, teamId);
+  return upcomingSessions(events);
+}
+
+function upcomingSessions(events: ESPNEvent[]): ScheduledSession[] {
   const now = new Date();
 
-  return events.filter(event => {
-    const eventDate = new Date(event.date);
-    return eventDate >= now;
-  });
+  return events
+    .flatMap(toNotifiableSessions)
+    .filter(session => new Date(session.date) >= now);
 }
 
 /**
