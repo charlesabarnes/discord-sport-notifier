@@ -32,7 +32,6 @@ This project is a Discord bot that notifies specific roles when a sports game is
     ```
     # Bot Authentication
     DISCORD_TOKEN=your-discord-bot-token
-    SPORTSDB_API_KEY=your-tv-db-api-key
     
     # Database Configuration
     MONGODB_URI=your-mongodb-connection-string
@@ -46,7 +45,7 @@ This project is a Discord bot that notifies specific roles when a sports game is
     DISCORD_CLIENT_ID=your-discord-application-client-id
     DISCORD_CLIENT_SECRET=your-discord-application-client-secret
     DISCORD_CALLBACK_URL=http://localhost:3000/auth/discord/callback
-    SESSION_SECRET=your-session-secret-key
+    SESSION_SECRET=a-long-random-string # generate with: openssl rand -hex 32
     ```
 
 3. **Setting up Discord OAuth (OPTIONAL)**
@@ -93,8 +92,7 @@ The project includes a web-based configuration UI that allows you to manage your
 The UI operates in two modes:
 
 1. **Basic Mode** (default): Manual configuration without Discord integration
-   - Requires manual entry of Discord IDs (roles, channels)
-   - Requires manual entry of team and league IDs from TheSportsDB
+   - Read-only: shows the current configuration but cannot edit it
    - No login required
 
 2. **Enhanced Mode**: With Discord OAuth integration
@@ -143,7 +141,6 @@ docker-compose up -d
 # Or using Docker directly
 docker run -d \
   -e DISCORD_TOKEN=your_token \
-  -e SPORTSDB_API_KEY=your_key \
   -e MONGODB_URI=your_mongodb_uri \
   -p 3000:3000 \
   ghcr.io/charlesabarnes/discord-sport-notifier:latest
@@ -157,6 +154,31 @@ Pre-built Docker images are available on GitHub Container Registry:
 ghcr.io/charlesabarnes/discord-sport-notifier:latest
 ```
 
+## Notifications
+
+The bot checks each watched team and league hourly and announces a game ten
+minutes before it starts.
+
+### Racing (F1, NASCAR, IndyCar)
+
+A race weekend is a single ESPN event containing several sessions - practice,
+qualifying and the race. The bot flattens those into individual sessions and
+**only announces the race**; practice and qualifying are skipped. To change
+that, edit `NOTIFIED_SESSION_TYPES` in `src/libs/espn/index.ts`.
+
+## Bot permissions
+
+In the server you are configuring, the bot needs:
+
+| Permission | Needed for |
+| --- | --- |
+| View Channel / Send Messages | Posting notifications |
+| Mention @everyone, @here, and All Roles | Pinging a role that is not itself marked mentionable |
+| Manage Roles | Creating roles from the UI (optional) |
+
+For role creation, the bot's own role must also sit **above** the roles it
+creates in Server Settings -> Roles.
+
 ## Screenshot
 
 ![Discord Sport Notifier Screenshot](discord_sports_notifier.jpg)
@@ -169,7 +191,6 @@ ghcr.io/charlesabarnes/discord-sport-notifier:latest
 
 2. Set the required environment variables in the Unraid Docker template:
    - DISCORD_TOKEN
-   - SPORTSDB_API_KEY
    - MONGODB_URI
    - BASE_URL (your external URL, e.g., "http://unraid.local:3000" or "https://sports.example.com")
    
