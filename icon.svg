@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#6b77f5"/>
+      <stop offset="0.55" stop-color="#5865f2"/>
+      <stop offset="1" stop-color="#4049c9"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="116" ry="116" fill="url(#bg)"/>
+  <rect width="512" height="256" rx="116" ry="116" fill="url(#sheen)"/>
+
+  <!-- Bell -->
+  <g transform="translate(256 268) scale(13.6) translate(-12 -12)"
+     fill="none" stroke="#ffffff" stroke-width="1.85"
+     stroke-linecap="round" stroke-linejoin="round">
+    <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/>
+    <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+  </g>
+
+  <!-- "Live" pulse -->
+  <circle cx="367" cy="150" r="52" fill="#5865f2"/>
+  <circle cx="367" cy="150" r="34" fill="#34d399"/>
+</svg>
