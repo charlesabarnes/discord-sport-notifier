@@ -1,20 +1,14 @@
 import express from 'express';
 import { engine } from 'express-handlebars';
 import bodyParser from 'body-parser';
-import fs from 'fs';
-import path from 'path';
 import * as dotenv from 'dotenv';
-import cors from 'cors';
 import passport from 'passport';
 import { Strategy as DiscordStrategy } from 'passport-discord';
 import session from 'express-session';
 import MongoStore from 'connect-mongo';
-import { Client, GatewayIntentBits } from 'discord.js';
+import { Client, GatewayIntentBits, ColorResolvable, PermissionFlagsBits } from 'discord.js';
 import mongoose from 'mongoose';
-
-// Import models (old TheSportsDB models - kept for migration reference)
-import Team from './models/Team';
-import League from './models/League';
+import { randomBytes } from 'crypto';
 
 // Import new ESPN models (separate collections)
 import ESPNTeam from './models/ESPNTeam';
@@ -35,7 +29,13 @@ const CALLBACK_URL = process.env.DISCORD_CALLBACK_URL || `${BASE_URL}/auth/disco
 
 // Check if Discord OAuth credentials are set
 const DISCORD_OAUTH_ENABLED = !!(CLIENT_ID && CLIENT_SECRET);
-const SESSION_SECRET = process.env.SESSION_SECRET || 'discord-sport-notifier-secret';
+// The previous fallback was a literal in this public repo, which meant anyone
+// could forge a session cookie. An ephemeral random key is strictly better:
+// worst case, a restart signs everyone out.
+const SESSION_SECRET = process.env.SESSION_SECRET || randomBytes(32).toString('hex');
+if (!process.env.SESSION_SECRET) {
+  console.warn('SESSION_SECRET is not set - using a random key. Sessions will not survive a restart.');
+}
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/discord-sport-notifier';
 
 // Connect to MongoDB
@@ -69,6 +69,13 @@ app.engine('handlebars', engine({
     },
     firstChar: function(text: string) {
       return text && text.length > 0 ? text.charAt(0) : '';
+    },
+    /**
+     * Serialise server data for a <script type="application/json"> block.
+     * `<` is escaped so a guild name can never close the tag early.
+     */
+    json: function(value: any) {
+      return JSON.stringify(value ?? null).replace(/</g, '\\u003c');
     }
   }
 }));
@@ -121,7 +128,6 @@ if (DISCORD_OAUTH_ENABLED) {
 }
 
 // Configure middleware
-app.use(cors());
 app.use(bodyParser.urlencoded({ extended: false }));
 app.use(bodyParser.json());
 app.use(express.static('public'));
@@ -152,6 +158,82 @@ function isAuthenticated(req: any, res: any, next: any) {
   }
   
   res.redirect('/login');
+}
+
+/** API equivalent of isAuthenticated: 401 instead of a redirect to /login. */
+function isAuthenticatedApi(req: any, res: any, next: any) {
+  if (!DISCORD_OAUTH_ENABLED) {
+    return next();
+  }
+
+  if (req.isAuthenticated && req.isAuthenticated()) {
+    return next();
+  }
+
+  return res.status(401).json({ error: 'Not authenticated' });
+}
+
+const MANAGE_GUILD = 0x20;
+const GUILD_CACHE_TTL_MS = 60 * 1000;
+const guildCache = new Map<string, { guilds: any[]; expires: number }>();
+
+/** Discord's /users/@me/guilds is slow and rate limited; cache it briefly. */
+async function getGuildsCached(userId: string, accessToken: string): Promise<any[]> {
+  const cached = guildCache.get(userId);
+  if (cached && cached.expires > Date.now()) {
+    return cached.guilds;
+  }
+
+  const guilds = await getGuilds(accessToken);
+  const list = Array.isArray(guilds) ? guilds : [];
+  guildCache.set(userId, { guilds: list, expires: Date.now() + GUILD_CACHE_TTL_MS });
+  return list;
+}
+
+/**
+ * Confirm the caller can administer the guild they are writing to.
+ *
+ * Without this, any authenticated user could add or remove notifications on
+ * any server just by passing someone else's guildId.
+ */
+async function canManageGuild(req: any, guildId: string): Promise<boolean> {
+  if (!DISCORD_OAUTH_ENABLED) {
+    return true;
+  }
+
+  const user = req.user;
+  if (!user?.accessToken || !guildId) {
+    return false;
+  }
+
+  const guilds = await getGuildsCached(user.id, user.accessToken);
+  const guild = guilds.find((g: any) => g.id === guildId);
+  if (!guild) {
+    return false;
+  }
+
+  return guild.owner === true || (Number(guild.permissions) & MANAGE_GUILD) === MANAGE_GUILD;
+}
+
+/** Middleware form: reads guildId from the body or the query string. */
+function requiresGuildAccess(req: any, res: any, next: any) {
+  const guildId = req.params?.guildId || req.body?.guildId || (req.query?.guildId as string);
+
+  if (!guildId) {
+    return res.status(400).json({ error: 'guildId is required' });
+  }
+
+  canManageGuild(req, guildId)
+    .then(allowed => {
+      if (!allowed) {
+        return res.status(403).json({ error: 'You do not have permission to manage this server' });
+      }
+      return next();
+    })
+    .catch(error => {
+      console.error('Guild permission check failed:', error);
+      res.status(500).json({ error: 'Failed to verify server permissions' });
+    });
 }
 
 // Connect Discord client using the bot token if available
@@ -213,19 +295,34 @@ async function getGuildData(guildId: string) {
       throw error;
     });
     
-    const channels = await guild.channels.fetch();
-    const roles = await guild.roles.fetch();
-    
+    const [channels, roles, me] = await Promise.all([
+      guild.channels.fetch(),
+      guild.roles.fetch(),
+      guild.members.fetchMe()
+    ]);
+
     return {
-      channels: channels.filter(c => c?.type === 0).map(c => ({ 
-        id: c!.id, 
-        name: c!.name 
+      channels: channels.filter(c => c?.type === 0).map(c => ({
+        id: c!.id,
+        name: c!.name
       })),
-      roles: roles.map(r => ({ 
-        id: r.id, 
-        name: r.name, 
-        color: r.hexColor 
-      }))
+      roles: roles
+        .filter(r => !r.managed && r.name !== '@everyone')
+        .sort((a, b) => b.position - a.position)
+        .map(r => ({
+          id: r.id,
+          name: r.name,
+          color: r.hexColor,
+          mentionable: r.mentionable,
+          // Roles above the bot cannot be edited by it.
+          editable: r.position < me.roles.highest.position
+        })),
+      // Lets the UI explain why role creation is unavailable instead of
+      // surfacing a bare 403 after the user fills in the form.
+      botPermissions: {
+        canManageRoles: me.permissions.has(PermissionFlagsBits.ManageRoles),
+        canMentionAllRoles: me.permissions.has(PermissionFlagsBits.MentionEveryone)
+      }
     };
   } catch (error: any) {
     console.error('Error fetching guild data:', error);
@@ -287,12 +384,6 @@ async function getConfig(): Promise<Config> {
     // Return empty config if error
     return { teams: [], leagues: [] };
   }
-}
-
-// This function is now deprecated as we use direct MongoDB operations
-// Keeping interface compatibility for legacy code
-async function saveConfig(config: Config): Promise<void> {
-  console.warn('saveConfig is deprecated, use direct MongoDB operations instead');
 }
 
 // Auth routes
@@ -361,7 +452,7 @@ app.get('/', isAuthenticated, async (req, res) => {
 });
 
 // API routes for config management
-app.get('/api/config', async (req, res) => {
+app.get('/api/config', isAuthenticatedApi, async (req, res) => {
   try {
     const config = await getConfig();
     res.json(config);
@@ -379,7 +470,7 @@ app.post('/api/config', (req, res) => {
 });
 
 // Team-specific endpoints (using new ESPN collections)
-app.post('/api/teams', async (req, res) => {
+app.post('/api/teams', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
   try {
     const { teamId, teamName, teamLogo, sport, leagueSlug, notifyRoleId, channelId, guildId } = req.body;
 
@@ -415,7 +506,7 @@ app.post('/api/teams', async (req, res) => {
   }
 });
 
-app.get('/api/teams', async (req, res) => {
+app.get('/api/teams', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
   try {
     const guildId = req.query.guildId as string;
 
@@ -434,15 +525,55 @@ app.get('/api/teams', async (req, res) => {
   }
 });
 
-app.delete('/api/teams/:teamId', async (req, res) => {
+/**
+ * Update the notify role or channel on a watched team.
+ *
+ * Previously the only way to repoint a team at a different role was to delete
+ * it and add it again.
+ */
+app.patch('/api/teams/:teamId', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
+  try {
+    const teamId = req.params.teamId;
+    const { guildId, sport, leagueSlug, notifyRoleId, channelId } = req.body;
+
+    const updates: Record<string, string> = {};
+    if (notifyRoleId) updates.notifyRoleId = notifyRoleId;
+    if (channelId) updates.channelId = channelId;
+
+    if (!Object.keys(updates).length) {
+      return res.status(400).json({ error: 'Nothing to update' });
+    }
+
+    const team = await ESPNTeam.findOneAndUpdate(
+      { teamId, guildId, ...(sport ? { sport } : {}), ...(leagueSlug ? { leagueSlug } : {}) },
+      { $set: updates },
+      { new: true }
+    );
+
+    if (!team) {
+      return res.status(404).json({ error: 'Team not found' });
+    }
+
+    return res.json({ success: true, team });
+  } catch (error) {
+    console.error('Failed to update team:', error);
+    return res.status(500).json({ error: 'Failed to update team' });
+  }
+});
+
+app.delete('/api/teams/:teamId', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
   try {
     const teamId = req.params.teamId;
     const guildId = req.query.guildId as string;
+    const { sport, leagueSlug } = req.query as { sport?: string; leagueSlug?: string };
 
-    // Delete team from ESPN collection
+    // Team ids are only unique within a league - NBA 13 and NHL 13 are
+    // different teams - so match the same key the unique index uses.
     const result = await ESPNTeam.deleteOne({
       teamId,
-      guildId
+      guildId,
+      ...(sport ? { sport } : {}),
+      ...(leagueSlug ? { leagueSlug } : {})
     });
 
     if (result.deletedCount === 0) {
@@ -457,7 +588,7 @@ app.delete('/api/teams/:teamId', async (req, res) => {
 });
 
 // League-specific endpoints (using new ESPN collections)
-app.post('/api/leagues', async (req, res) => {
+app.post('/api/leagues', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
   try {
     const { leagueId, leagueName, leagueLogo, sport, notifyRoleId, channelId, excludedWords, guildId } = req.body;
 
@@ -501,7 +632,7 @@ app.post('/api/leagues', async (req, res) => {
   }
 });
 
-app.get('/api/leagues', async (req, res) => {
+app.get('/api/leagues', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
   try {
     const guildId = req.query.guildId as string;
 
@@ -520,15 +651,55 @@ app.get('/api/leagues', async (req, res) => {
   }
 });
 
-app.delete('/api/leagues/:leagueId', async (req, res) => {
+/**
+ * Update the notify role, channel or excluded words on a watched league.
+ */
+app.patch('/api/leagues/:leagueId', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
+  try {
+    const leagueId = req.params.leagueId;
+    const { guildId, sport, notifyRoleId, channelId, excludedWords } = req.body;
+
+    const updates: Record<string, any> = {};
+    if (notifyRoleId) updates.notifyRoleId = notifyRoleId;
+    if (channelId) updates.channelId = channelId;
+    if (excludedWords !== undefined) {
+      updates.excludedWords = Array.isArray(excludedWords)
+        ? excludedWords
+        : String(excludedWords).split(',').map(word => word.trim()).filter(Boolean);
+    }
+
+    if (!Object.keys(updates).length) {
+      return res.status(400).json({ error: 'Nothing to update' });
+    }
+
+    const league = await ESPNLeague.findOneAndUpdate(
+      { leagueId, guildId, ...(sport ? { sport } : {}) },
+      { $set: updates },
+      { new: true }
+    );
+
+    if (!league) {
+      return res.status(404).json({ error: 'League not found' });
+    }
+
+    return res.json({ success: true, league });
+  } catch (error) {
+    console.error('Failed to update league:', error);
+    return res.status(500).json({ error: 'Failed to update league' });
+  }
+});
+
+app.delete('/api/leagues/:leagueId', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
   try {
     const leagueId = req.params.leagueId;
     const guildId = req.query.guildId as string;
+    const { sport } = req.query as { sport?: string };
 
     // Delete league from ESPN collection
     const result = await ESPNLeague.deleteOne({
       leagueId,
-      guildId
+      guildId,
+      ...(sport ? { sport } : {})
     });
 
     if (result.deletedCount === 0) {
@@ -564,6 +735,52 @@ app.get('/api/discord/guilds/:guildId', isAuthenticated, async (req, res) => {
   } catch (error) {
     res.status(500).json({ error: 'Failed to fetch guild data' });
     return;
+  }
+});
+
+/**
+ * Create a Discord role in a guild.
+ *
+ * Saves a trip to Discord's settings when adding a team: the bot creates the
+ * role and the caller can immediately point notifications at it. Requires the
+ * bot to have Manage Roles, and its own role must outrank the new one.
+ */
+app.post('/api/discord/guilds/:guildId/roles', isAuthenticatedApi, requiresGuildAccess, async (req, res) => {
+  try {
+    const guildId = req.params.guildId;
+    const { name, color, mentionable } = req.body;
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ error: 'A role name is required' });
+    }
+
+    if (!process.env.DISCORD_TOKEN || !discordClient.isReady()) {
+      return res.status(503).json({ error: 'Discord bot is not connected' });
+    }
+
+    const guild = await discordClient.guilds.fetch(guildId);
+    const role = await guild.roles.create({
+      name: String(name).trim().slice(0, 100),
+      color: (color || '#99aab5') as ColorResolvable,
+      // Notifications mention the role, so it has to be mentionable.
+      mentionable: mentionable !== false,
+      reason: 'Created from Discord Sport Notifier'
+    });
+
+    return res.json({ success: true, role: { id: role.id, name: role.name, color: role.hexColor } });
+  } catch (error: any) {
+    console.error('Failed to create role:', error);
+
+    if (error.code === 50013) {
+      return res.status(403).json({
+        error: 'The bot lacks the Manage Roles permission, or its own role is not high enough in the list.'
+      });
+    }
+    if (error.code === 30005) {
+      return res.status(400).json({ error: 'This server has reached the maximum number of roles.' });
+    }
+
+    return res.status(500).json({ error: error.message || 'Failed to create role' });
   }
 });
 
