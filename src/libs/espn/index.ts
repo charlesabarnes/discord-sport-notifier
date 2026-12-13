@@ -311,9 +311,13 @@ export async function getTeams(sport: string, league: string): Promise<ESPNTeam[
 
 /**
  * Fetch schedule for a specific team
+ *
+ * Soccer schedules list only played matches unless fixtures are requested;
+ * every other sport returns the whole season either way.
  */
 export async function getTeamSchedule(sport: string, league: string, teamId: string): Promise<ESPNEvent[]> {
-  const url = `${ESPN_BASE_URL}/${sport}/${league}/teams/${teamId}/schedule`;
+  const query = sport === 'soccer' ? '?fixture=true' : '';
+  const url = `${ESPN_BASE_URL}/${sport}/${league}/teams/${teamId}/schedule${query}`;
 
   const response = await fetch(url);
   if (!response.ok) {
