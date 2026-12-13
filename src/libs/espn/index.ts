@@ -357,6 +357,9 @@ export async function getUpcomingEvents(sport: string, league: string): Promise<
 /** How many days ahead to scan the league scoreboard for a team's matches. */
 const SCOREBOARD_LOOKAHEAD_DAYS = 7;
 
+/** ESPN's season type for preseason and spring training, which team schedules leave out. */
+const PRESEASON_TYPE = 1;
+
 /** ESPN keys scoreboard days to US Eastern time, as YYYYMMDD. */
 function scoreboardDate(date: Date): string {
   return date.toLocaleDateString('en-CA', { timeZone: 'America/New_York' }).replace(/-/g, '');
@@ -365,8 +368,8 @@ function scoreboardDate(date: Date): string {
 /**
  * A team's matches as listed on the league scoreboard.
  *
- * Soccer playoff matches are scheduled round by round and can be missing from
- * the team schedule right up to kickoff, while the scoreboard has them.
+ * Playoff games are scheduled round by round and can be missing from the team
+ * schedule right up to kickoff, while the scoreboard has them.
  */
 async function getTeamScoreboardEvents(sport: string, league: string, teamId: string): Promise<ESPNEvent[]> {
   const dates: (string | undefined)[] = [undefined];
@@ -380,6 +383,7 @@ async function getTeamScoreboardEvents(sport: string, league: string, teamId: st
 
   return scoreboards
     .flatMap(scoreboard => scoreboard.events || [])
+    .filter(event => event.season?.type !== PRESEASON_TYPE)
     .filter(event => event.competitions?.some(competition =>
       competition.competitors?.some(competitor => competitor.id === teamId || competitor.team?.id === teamId)
     ));
@@ -389,13 +393,13 @@ async function getTeamScoreboardEvents(sport: string, league: string, teamId: st
  * Upcoming sessions for a specific team.
  */
 export async function getUpcomingTeamEvents(sport: string, league: string, teamId: string): Promise<ScheduledSession[]> {
-  const events = await getTeamSchedule(sport, league, teamId);
+  const [events, scoreboardEvents] = await Promise.all([
+    getTeamSchedule(sport, league, teamId),
+    getTeamScoreboardEvents(sport, league, teamId)
+  ]);
 
-  if (sport === 'soccer') {
-    const known = new Set(events.map(event => event.id));
-    const extra = await getTeamScoreboardEvents(sport, league, teamId);
-    events.push(...extra.filter(event => !known.has(event.id) && known.add(event.id)));
-  }
+  const known = new Set(events.map(event => event.id));
+  events.push(...scoreboardEvents.filter(event => !known.has(event.id) && known.add(event.id)));
 
   return upcomingSessions(events);
 }
